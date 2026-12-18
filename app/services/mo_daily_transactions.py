@@ -8,7 +8,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from app.core.audit_logger import audit_logger
-from app.core.mo.config import ACCESS_FIELD_ONLY, get_employee_access_level
+from app.core.mo.config import ACCESS_DEPARTMENT_ONLY, ACCESS_DIVISION_ONLY, ACCESS_FIELD_ONLY, get_employee_access_level
 from app.core.mo.scope import (
     actor_has_department_scope,
     enforce_division_scope,
@@ -27,7 +27,6 @@ from app.core.mo.workflow_access import (
     enforce_edit_owner_or_approver,
     has_department_authority,
     ensure_actor_owns_workflow,
-    is_admin,
     workflow_rank,
 )
 from app.core.mo.workflow_status import (
@@ -54,11 +53,13 @@ from app.core.registries import (
 from app.models.departments import Department
 from app.models.divisions import Division
 from app.models.employees import Employee
+from app.models.mo_workflow_events import MoWorkflowEvent
 from app.models.mo_daily_transaction_details import MoDailyTransactionDetail1
 from app.models.mo_daily_transaction_project import MoDailyTransactionProject
 from app.models.mo_daily_transactions import ApprovedStatusEnum, MoDailyTransaction
 from app.models.mo_transaction_discipline_warning import MoTransactionDisciplineWarning
 from app.models.positions import Position
+from app.services.mo_workflow_events import record_workflow_event
 from app.schemas.mo_daily_transactions import (
     MoDailyTransactionCreate,
     MoDailyTransactionResponse,
@@ -137,8 +138,8 @@ class MoDailyTransactionService:
             return default
 
     @staticmethod
-    def _initial_workflow_status(actor: Employee) -> str:
-        actor_rank = workflow_rank(actor)
+    def _initial_workflow_status(actor: Employee, db: Session) -> str:
+        actor_rank = workflow_rank(actor, db)
         return initial_workflow_status(actor_rank)
 
     @staticmethod
@@ -425,45 +426,49 @@ class MoDailyTransactionService:
         status: Optional[ApprovedStatusEnum] = None,
         created_by: Optional[str] = None,
     ) -> List[dict]:
-        if not is_admin(actor_employee, db):
-            access_level = get_employee_access_level(actor_employee)
-            if access_level == ACCESS_FIELD_ONLY:
-                if field_id is not None and field_id != actor_employee.field_id:
-                    raise HTTPException(
-                        status_code=http_status.HTTP_403_FORBIDDEN,
-                        detail="You can only list reports in your own field",
-                    )
-                field_id = actor_employee.field_id
-                if department_id is not None:
-                    enforce_same_department(actor_employee, department_id, db)
-            else:
-                if (
-                    department_id is not None
-                    and department_id != actor_employee.department_id
-                ):
-                    raise HTTPException(
-                        status_code=http_status.HTTP_403_FORBIDDEN,
-                        detail="You can only list reports in your own department",
-                    )
-                department_id = actor_employee.department_id
-
-            if (
-                access_level != ACCESS_FIELD_ONLY
-                and not actor_has_department_scope(actor_employee, db)
-            ):
-                if (
-                    division_id is not None
-                    and division_id != actor_employee.division_id
-                ):
-                    raise HTTPException(
-                        status_code=http_status.HTTP_403_FORBIDDEN,
-                        detail="You can only list reports in your own division",
-                    )
-                division_id = (
-                    actor_employee.division_id
-                    if actor_employee.division_id is not None
-                    else -1
+        access_level = get_employee_access_level(actor_employee, db)
+        if access_level not in {ACCESS_FIELD_ONLY, ACCESS_DEPARTMENT_ONLY, ACCESS_DIVISION_ONLY}:
+            raise HTTPException(
+                status_code=http_status.HTTP_403_FORBIDDEN,
+                detail="MO access denied",
+            )
+        if access_level == ACCESS_FIELD_ONLY:
+            if field_id is not None and field_id != actor_employee.field_id:
+                raise HTTPException(
+                    status_code=http_status.HTTP_403_FORBIDDEN,
+                    detail="You can only list reports in your own field",
                 )
+            field_id = actor_employee.field_id
+            if department_id is not None:
+                enforce_same_department(actor_employee, department_id, db)
+        else:
+            if (
+                department_id is not None
+                and department_id != actor_employee.department_id
+            ):
+                raise HTTPException(
+                    status_code=http_status.HTTP_403_FORBIDDEN,
+                    detail="You can only list reports in your own department",
+                )
+            department_id = actor_employee.department_id
+
+        if (
+            access_level != ACCESS_FIELD_ONLY
+            and not actor_has_department_scope(actor_employee, db)
+        ):
+            if (
+                division_id is not None
+                and division_id != actor_employee.division_id
+            ):
+                raise HTTPException(
+                    status_code=http_status.HTTP_403_FORBIDDEN,
+                    detail="You can only list reports in your own division",
+                )
+            division_id = (
+                actor_employee.division_id
+                if actor_employee.division_id is not None
+                else -1
+            )
 
         stmt = select(MoDailyTransaction)
         if field_id is not None:
@@ -532,7 +537,7 @@ class MoDailyTransactionService:
             Division.division_id.not_in(reported_today),
         )
 
-        if actor_employee.position_id not in {1, 5}:
+        if get_employee_access_level(actor_employee, db) != ACCESS_DEPARTMENT_ONLY:
             stmt = stmt.where(Division.division_id == actor_employee.division_id)
 
         rows = db.execute(stmt.order_by(Division.division_name)).scalars().all()
@@ -630,11 +635,11 @@ class MoDailyTransactionService:
             )
 
         workflow_status = MoDailyTransactionService._initial_workflow_status(
-            actor_employee
+            actor_employee, db
         )
         if requested_status == ApprovedStatusEnum.APPROVED.value:
             workflow_status = make_workflow_status(
-                workflow_rank(actor_employee),
+                workflow_rank(actor_employee, db),
                 WORKFLOW_APPROVED,
             )
 
@@ -671,6 +676,7 @@ class MoDailyTransactionService:
         MoDailyTransactionService._replace_detail2(
             db, txn.mo_daily_transaction_id, data
         )
+        record_workflow_event(db, txn, actor_employee, "CREATED")
         db.commit()
         db.refresh(txn)
 
@@ -812,9 +818,9 @@ class MoDailyTransactionService:
         is_approve_action = requested_status == ApprovedStatusEnum.APPROVED.value
         is_send_back_action = requested_status == ApprovedStatusEnum.REJECTED.value
         actor_has_authority = has_department_authority(actor_employee, db)
-        actor_can_approve_step = can_approve_workflow_step(actor_employee, txn)
-        actor_can_send_back_step = can_send_back_workflow_step(actor_employee, txn)
-        actor_rank = workflow_rank(actor_employee)
+        actor_can_approve_step = can_approve_workflow_step(actor_employee, txn, db)
+        actor_can_send_back_step = can_send_back_workflow_step(actor_employee, txn, db)
+        actor_rank = workflow_rank(actor_employee, db)
         workflow_rank_code, workflow_state = split_workflow_status(
             txn.workflow_status
         )
@@ -860,6 +866,7 @@ class MoDailyTransactionService:
                 txn.workflow_status = requested_workflow_status
                 txn.updated_by = actor_employee.employee_code
                 txn.updated_at = func.now()
+                record_workflow_event(db, txn, actor_employee, "UPDATED")
                 db.commit()
                 db.refresh(txn)
                 return MoDailyTransactionService._build_response(txn, db)
@@ -905,6 +912,7 @@ class MoDailyTransactionService:
             txn.workflow_status = requested_workflow_status
             txn.updated_by = actor_employee.employee_code
             txn.updated_at = func.now()
+            record_workflow_event(db, txn, actor_employee, "UPDATED")
             db.commit()
             db.refresh(txn)
             return MoDailyTransactionService._build_response(txn, db)
@@ -955,7 +963,7 @@ class MoDailyTransactionService:
             and not can_send_back_approved
         ):
             ensure_actor_owns_workflow(
-                txn, actor_employee, WORKFLOW_WAITING
+                txn, actor_employee, WORKFLOW_WAITING, db
             )
 
         if status_changed and requested_status == ApprovedStatusEnum.PENDING.value:
@@ -1103,7 +1111,7 @@ class MoDailyTransactionService:
         txn.updated_by = actor_employee.employee_code
         txn.updated_at = func.now()
 
-        db.commit()
+        db.flush()
 
         # Replace detail rows (only if any detail1 fields are in payload)
         has_detail_fields = any(name in data for name in DETAIL_1_COLUMNS)
@@ -1122,6 +1130,12 @@ class MoDailyTransactionService:
                 db, txn.mo_daily_transaction_id, data
             )
 
+        action = (
+            "APPROVED" if is_approve_action else
+            "SENT_BACK" if is_send_back_action else
+            "UPDATED"
+        )
+        record_workflow_event(db, txn, actor_employee, action)
         db.commit()
         db.refresh(txn)
 
@@ -1217,6 +1231,11 @@ class MoDailyTransactionService:
             delete(MoDailyTransactionProject).where(
                 MoDailyTransactionProject.mo_daily_transaction_id
                 == mo_daily_transaction_id
+            )
+        )
+        db.execute(
+            delete(MoWorkflowEvent).where(
+                MoWorkflowEvent.mo_daily_transaction_id == mo_daily_transaction_id
             )
         )
         db.delete(txn)

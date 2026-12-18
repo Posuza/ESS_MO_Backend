@@ -68,6 +68,8 @@ class EmployeeInfo(BaseModel):
     field_name: Optional[str] = None
     position_id: Optional[int] = None
     position_name: str
+    rbac_group_key: Optional[str] = None
+    mo_view_scope: Optional[str] = None
     department_id: Optional[int] = None
     department_name: Optional[str] = None
     division_id: Optional[int] = None

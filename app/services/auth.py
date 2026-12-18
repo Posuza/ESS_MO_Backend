@@ -30,6 +30,7 @@ from app.models.name_prefixs import NamePrefix
 from app.models.positions import Position
 from app.models.roles import Role
 from app.models.routes import Route
+from app.core.mo.rbac_view import current_group_key, current_view_scope
 from app.services.email import (
     send_change_password_notification_email,
     send_plain_password_email,
@@ -266,6 +267,7 @@ class EmployeeAuthService:
         department_name = db_dept.department_name if db_dept else ""
         division_name = db_division.division_name if db_division else ""
         route_name = db_route.route_name if db_route else ""
+        rbac_group_key = current_group_key(db, employee)
 
         return {
             "employee": {
@@ -279,6 +281,8 @@ class EmployeeAuthService:
                 "field_name": field_name,
                 "position_id": employee.position_id or None,
                 "position_name": position_name,
+                "rbac_group_key": rbac_group_key,
+                "mo_view_scope": current_view_scope(db, employee),
                 "department_id": employee.department_id or None,
                 "department_name": department_name,
                 "division_id": employee.division_id or None,

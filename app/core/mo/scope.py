@@ -8,10 +8,10 @@ from sqlalchemy.orm import Session
 
 from app.core.mo.config import (
     ACCESS_DEPARTMENT_ONLY,
+    ACCESS_DIVISION_ONLY,
     ACCESS_FIELD_ONLY,
     get_employee_access_level,
 )
-from app.core.mo.workflow_access import is_admin
 from app.models.departments import Department
 from app.models.divisions import Division
 from app.models.employees import Employee
@@ -108,9 +108,8 @@ def validate_report_scope_is_active(db: Session, txn: MoDailyTransaction) -> Non
 def enforce_same_department(
     actor: Employee, department_id: Optional[int], db: Session
 ) -> None:
-    if is_admin(actor, db):
-        return
-    if get_employee_access_level(actor) == ACCESS_FIELD_ONLY:
+    access_level = get_employee_access_level(actor, db)
+    if access_level == ACCESS_FIELD_ONLY:
         department = db.execute(
             select(Department).where(Department.department_id == department_id)
         ).scalars().first()
@@ -125,7 +124,7 @@ def enforce_same_department(
             status_code=http_status.HTTP_403_FORBIDDEN,
             detail="Department is required",
         )
-    if actor.department_id != department_id:
+    if access_level not in {ACCESS_DEPARTMENT_ONLY, ACCESS_DIVISION_ONLY} or actor.department_id != department_id:
         raise HTTPException(
             status_code=http_status.HTTP_403_FORBIDDEN,
             detail="You can only access reports in your own department",
@@ -133,10 +132,10 @@ def enforce_same_department(
 
 
 def actor_has_department_scope(actor: Employee, db: Session) -> bool:
-    return get_employee_access_level(actor) in {
+    return get_employee_access_level(actor, db) in {
         ACCESS_FIELD_ONLY,
         ACCESS_DEPARTMENT_ONLY,
-    } or is_admin(actor, db)
+    }
 
 
 def enforce_division_scope(

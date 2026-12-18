@@ -15,9 +15,9 @@ async def api_list_reports(
     ...
 
 Logic (mo_active_required):
-  - FIELD_ONLY:      position + field active
-  - DEPARTMENT_ONLY: position + department active
-  - DIVISION_ONLY:  position + department + division active
+  - FIELD_ONLY:      active RBAC mapping, position, and field
+  - DEPARTMENT_ONLY: active RBAC mapping, position, field, and department
+  - DIVISION_ONLY:  active RBAC mapping, position, field, department, and division
   - Other:           reject — not authorized for MO
 """
 
@@ -94,10 +94,6 @@ def _check_active(db: Session, employee: Employee, check_type: str) -> None:
     model, field, label, not_found_msg, inactive_msg = ACTIVE_CHECK_MAP[check_type]
     employee_value = getattr(employee, field, None)
 
-    # Legacy data uses division_id == 0 for department-wide scope.
-    if field == "division_id" and employee_value == 0:
-        return
-
     if employee_value is None:
         audit_logger.log(action=f"{label}ไม่ได้กำหนด")
         raise HTTPException(
@@ -144,9 +140,9 @@ def mo_active_required(func):
     ``current_employee`` is already injected.
 
     Logic:
-      - FIELD_ONLY:      position + field active
-      - DEPARTMENT_ONLY: position + department active
-      - DIVISION_ONLY:  position + department + division active
+      - FIELD_ONLY:      active mapping, position, and field
+      - DEPARTMENT_ONLY: active mapping, position, field, and department
+      - DIVISION_ONLY:  active mapping, position, field, department, and division
       - Other:           reject — not authorized for MO
     """
 
@@ -165,16 +161,17 @@ def mo_active_required(func):
                 detail="MO dependency setup is invalid",
             )
 
-        access_level = get_employee_access_level(current_employee)
+        access_level = get_employee_access_level(current_employee, db)
         if access_level == ACCESS_FIELD_ONLY:
-            if current_employee.position_id is not None:
-                _check_active(db, current_employee, "position")
+            _check_active(db, current_employee, "position")
             _check_active(db, current_employee, "field")
         elif access_level == ACCESS_DEPARTMENT_ONLY:
             _check_active(db, current_employee, "position")
+            _check_active(db, current_employee, "field")
             _check_active(db, current_employee, "department")
         elif access_level == ACCESS_DIVISION_ONLY:
             _check_active(db, current_employee, "position")
+            _check_active(db, current_employee, "field")
             _check_active(db, current_employee, "department")
             _check_active(db, current_employee, "division")
         else:

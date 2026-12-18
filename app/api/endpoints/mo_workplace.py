@@ -3,7 +3,7 @@ from typing import List
 from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.orm import Session
 
-from app.api.dependencies import active_employee_required
+from app.api.dependencies import active_employee_required, mo_active_required
 from app.core.db.session import get_db
 from app.models.employees import Employee
 from app.schemas.mo_workplace import DepartmentResponse, DivisionResponse
@@ -14,6 +14,7 @@ router = APIRouter()
 
 @router.get("/divisions", response_model=List[DivisionResponse])
 @active_employee_required
+@mo_active_required
 async def api_list_divisions(
     request: Request,
     department_id: int = Query(..., gt=0),
@@ -31,6 +32,7 @@ async def api_list_divisions(
 
 @router.get("/departments", response_model=List[DepartmentResponse])
 @active_employee_required
+@mo_active_required
 async def api_list_departments_by_field(
     request: Request,
     field_id: int = Query(..., gt=0),
@@ -40,4 +42,5 @@ async def api_list_departments_by_field(
     return MoWorkplaceService.list_departments_by_field(
         db=db,
         field_id=field_id,
+        current_employee=current_employee,
     )
