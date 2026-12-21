@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from datetime import datetime
+import logging
+from time import perf_counter
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, Query, Request, status
@@ -18,6 +20,7 @@ from app.schemas.mo_daily_transactions import (
 from app.services.mo_daily_transactions import MoDailyTransactionService
 
 router = APIRouter()
+logger = logging.getLogger("uvicorn.error")
 
 
 @router.get("/", response_model=List[MoDailyTransactionResponse])
@@ -100,12 +103,20 @@ async def api_update_report(
     current_employee: Employee = None,
     db: Session = Depends(get_db),
 ):
-    return MoDailyTransactionService.update_report(
-        db=db,
-        mo_daily_transaction_id=mo_daily_transaction_id,
-        payload=request,
-        actor_employee=current_employee,
-    )
+    started_at = perf_counter()
+    try:
+        return MoDailyTransactionService.update_report(
+            db=db,
+            mo_daily_transaction_id=mo_daily_transaction_id,
+            payload=request,
+            actor_employee=current_employee,
+        )
+    finally:
+        logger.info(
+            "MO PATCH report_id=%s service_duration_ms=%.1f",
+            mo_daily_transaction_id,
+            (perf_counter() - started_at) * 1000,
+        )
 
 
 @router.delete("/{mo_daily_transaction_id}", status_code=status.HTTP_200_OK)

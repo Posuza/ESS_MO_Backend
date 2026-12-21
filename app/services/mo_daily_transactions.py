@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import defaultdict
 from datetime import date, datetime
 from typing import List, Optional
 
@@ -174,7 +175,11 @@ class MoDailyTransactionService:
         return "; ".join(changes) if changes else "no changes"
 
     @staticmethod
-    def _build_response(txn: MoDailyTransaction, db: Session) -> dict:
+    def _build_response(
+        txn: MoDailyTransaction,
+        db: Session,
+        prefetched: tuple | None = None,
+    ) -> dict:
         """Build a flat response dict from a transaction + its detail rows."""
         data = {
             "id": txn.mo_daily_transaction_id,
@@ -205,7 +210,7 @@ class MoDailyTransactionService:
             data[col] = 0
 
         # Load the single detail1 row (1:1 with transaction)
-        d1 = (
+        d1 = prefetched[0] if prefetched is not None else (
             db.execute(
                 select(MoDailyTransactionDetail1).where(
                     MoDailyTransactionDetail1.mo_daily_transaction_id
@@ -220,7 +225,7 @@ class MoDailyTransactionService:
                 data[col] = MoDailyTransactionService._as_int(getattr(d1, col, "0"))
 
         # Load disciplines
-        discipline_rows = (
+        discipline_rows = prefetched[1] if prefetched is not None else (
             db.execute(
                 select(MoTransactionDisciplineWarning)
                 .where(
@@ -245,7 +250,7 @@ class MoDailyTransactionService:
         data["disciplines"] = disciplines
 
         # Load projects
-        project_rows = (
+        project_rows = prefetched[2] if prefetched is not None else (
             db.execute(
                 select(MoDailyTransactionProject)
                 .where(
@@ -287,6 +292,18 @@ class MoDailyTransactionService:
         for col in DETAIL_1_COLUMNS:
             values[col] = MoDailyTransactionService._as_int(payload.get(col))
         db.add(MoDailyTransactionDetail1(**values))
+
+    @staticmethod
+    def _project_values(items: list | None) -> list[tuple]:
+        return [
+            (
+                item.get("name", ""),
+                item.get("detail", "") or "",
+                item.get("status", "") or "",
+                item.get("note", "") or "",
+            )
+            for item in (items or [])
+        ]
 
     @staticmethod
     def _get_next_discipline_custom_id(db: Session) -> int:
@@ -494,7 +511,53 @@ class MoDailyTransactionService:
             stmt = stmt.where(MoDailyTransaction.created_by == created_by)
         stmt = stmt.order_by(MoDailyTransaction.division_id.asc())
         rows = db.execute(stmt).scalars().all()
-        return [MoDailyTransactionService._build_response(r, db) for r in rows]
+        if not rows:
+            return []
+
+        details = {}
+        disciplines = defaultdict(list)
+        projects = defaultdict(list)
+        # Keep IN clauses small enough for SQLite as well as MySQL.
+        ids = [row.mo_daily_transaction_id for row in rows]
+        for offset in range(0, len(ids), 400):
+            batch = ids[offset:offset + 400]
+            details.update({
+                detail.mo_daily_transaction_id: detail
+                for detail in db.execute(
+                    select(MoDailyTransactionDetail1).where(
+                        MoDailyTransactionDetail1.mo_daily_transaction_id.in_(batch)
+                    )
+                ).scalars()
+            })
+            for item in db.execute(
+                select(MoTransactionDisciplineWarning).where(
+                    MoTransactionDisciplineWarning.mo_daily_transaction_id.in_(batch)
+                ).order_by(
+                    MoTransactionDisciplineWarning.mo_daily_transaction_id,
+                    MoTransactionDisciplineWarning.created_at,
+                )
+            ).scalars():
+                disciplines[item.mo_daily_transaction_id].append(item)
+            for item in db.execute(
+                select(MoDailyTransactionProject).where(
+                    MoDailyTransactionProject.mo_daily_transaction_id.in_(batch)
+                ).order_by(
+                    MoDailyTransactionProject.mo_daily_transaction_id,
+                    MoDailyTransactionProject.created_at,
+                )
+            ).scalars():
+                projects[item.mo_daily_transaction_id].append(item)
+
+        return [
+            MoDailyTransactionService._build_response(
+                row,
+                db,
+                (details.get(row.mo_daily_transaction_id),
+                 disciplines[row.mo_daily_transaction_id],
+                 projects[row.mo_daily_transaction_id]),
+            )
+            for row in rows
+        ]
 
     @staticmethod
     def list_available_report_divisions(
@@ -912,7 +975,7 @@ class MoDailyTransactionService:
             txn.workflow_status = requested_workflow_status
             txn.updated_by = actor_employee.employee_code
             txn.updated_at = func.now()
-            record_workflow_event(db, txn, actor_employee, "UPDATED")
+            record_workflow_event(db, txn, actor_employee, "EDITING")
             db.commit()
             db.refresh(txn)
             return MoDailyTransactionService._build_response(txn, db)
@@ -1113,19 +1176,43 @@ class MoDailyTransactionService:
 
         db.flush()
 
-        # Replace detail rows (only if any detail1 fields are in payload)
-        has_detail_fields = any(name in data for name in DETAIL_1_COLUMNS)
-        if has_detail_fields:
-            MoDailyTransactionService._replace_detail1(
-                db, txn.mo_daily_transaction_id, data
-            )
+        # Update only changed personnel counts. A status-only PATCH does no detail work.
+        changed_detail_fields = {
+            name: MoDailyTransactionService._as_int(data[name])
+            for name in DETAIL_1_COLUMNS
+            if name in data
+            and MoDailyTransactionService._as_int(data[name]) != old_data[name]
+        }
+        if changed_detail_fields:
+            detail = db.get(MoDailyTransactionDetail1, txn.mo_daily_transaction_id)
+            if detail is None:
+                values = {name: old_data[name] for name in DETAIL_1_COLUMNS}
+                values.update(changed_detail_fields)
+                db.add(MoDailyTransactionDetail1(
+                    mo_daily_transaction_id=txn.mo_daily_transaction_id,
+                    **values,
+                ))
+            else:
+                for name, value in changed_detail_fields.items():
+                    setattr(detail, name, value)
 
-        if "disciplines" in data:
+        new_disciplines = data.get("disciplines") or []
+        if "disciplines" in data and new_disciplines != old_data["disciplines"]:
             MoDailyTransactionService._replace_disciplines(
                 db, txn.mo_daily_transaction_id, data
             )
 
-        if "projects" in data or "guard_post_movements" in data:
+        projects_changed = (
+            "projects" in data
+            and MoDailyTransactionService._project_values(data["projects"])
+            != MoDailyTransactionService._project_values(old_data["projects"])
+        )
+        movements_changed = (
+            "guard_post_movements" in data
+            and MoDailyTransactionService._project_values(data["guard_post_movements"])
+            != MoDailyTransactionService._project_values(old_data["guard_post_movements"])
+        )
+        if projects_changed or movements_changed:
             MoDailyTransactionService._replace_detail2(
                 db, txn.mo_daily_transaction_id, data
             )

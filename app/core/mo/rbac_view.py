@@ -46,7 +46,11 @@ def current_group_key(db: Session, employee) -> str | None:
         .limit(2)
     )
     groups = db.execute(stmt).scalars().all()
-    return groups[0] if len(groups) == 1 else None
+    if len(groups) != 1:
+        return None
+    group_key = groups[0]
+    # MySQL can return this provider-owned VARCHAR column as bytes.
+    return group_key.decode("utf-8") if isinstance(group_key, bytes) else group_key
 
 
 def current_view_scope(db: Session, employee) -> str | None:
