@@ -125,14 +125,7 @@ class InternalMOTests(unittest.TestCase):
             disciplines=[{"key":"uniform","label":"Uniform","value":2}]), who or self.a)
 
     def update(self, rid, who=None, **changes):
-        who = who or self.a
-        if "version" not in changes:
-            changes["version"] = self.get(rid, who)["version"]
-        return call(S.update_report, rid, Update(**changes), who)
-
-    def remove(self, rid, who=None, version=None):
-        who = who or self.a
-        return call(S.delete_report, rid, who, version if version is not None else self.get(rid, who)["version"])
+        return call(S.update_report, rid, Update(**changes), who or self.a)
 
     def get(self, rid, who=None):
         return call(S.get_report, rid, who or self.a)
@@ -156,7 +149,7 @@ class InternalMOTests(unittest.TestCase):
         self.expect(409, self.create, self.b)
         self.assertEqual(self.update(rid, self.b, dept_guard_post_count=9)["dept_guard_post_count"], 9)
         self.assertEqual(self.get(rid)["disciplines"][0]["value"], 2)
-        self.remove(rid, self.a)
+        call(S.delete_report, rid, self.a)
         self.expect(404, self.get, rid)
         for model in (MoDailyTransaction, MoDailyTransactionDetail1, MoDailyTransactionProject,
                       MoTransactionDisciplineWarning, MoWorkflowEvent):
@@ -196,14 +189,14 @@ class InternalMOTests(unittest.TestCase):
                     raise TimeoutError("Test did not release writer")
             return original(txn, db, *args)
         with patch.object(S, "_build_response", side_effect=hold), ThreadPoolExecutor(max_workers=4) as pool:
-            first = pool.submit(self.update, rid, self.a, version=1, dept_guard_post_count=10)
+            first = pool.submit(self.update, rid, self.a, dept_guard_post_count=10)
             try:
                 self.assertTrue(entered.wait(10))
-                conflict = pool.submit(self.update, rid, self.b, version=1, dept_guard_post_count=20)
+                conflict = pool.submit(self.update, rid, self.b, dept_guard_post_count=20)
                 self.expect(409, conflict.result, 5)
-                conflict = pool.submit(self.remove, rid, self.b, 1)
+                conflict = pool.submit(call, S.delete_report, rid, self.b)
                 self.expect(409, conflict.result, 5)
-                independent = pool.submit(self.update, other, self.c, version=1, dept_guard_post_count=30)
+                independent = pool.submit(self.update, other, self.c, dept_guard_post_count=30)
                 self.assertEqual(independent.result(5)["dept_guard_post_count"], 30)
             finally:
                 release.set()
@@ -217,7 +210,7 @@ class InternalMOTests(unittest.TestCase):
         self.expect(403, self.update, rid, self.manager, approved_status="APPROVED")
         self.assertEqual(self.update(rid, self.a, workflow_status="EDITING_DIRECTOR")["workflow_status"], "EDITING_DIRECTOR")
         self.expect(409, self.update, rid, self.b, dept_guard_post_count=8)
-        self.expect(409, self.remove, rid, self.b)
+        self.expect(409, call, S.delete_report, rid, self.b)
         self.update(rid, self.a, workflow_status="WAITING_DIRECTOR")
         self.assertEqual(self.update(rid, self.b, approved_status="APPROVED")["approved_status"], "APPROVED")
         self.expect(409, self.update, rid, self.a, dept_guard_post_count=8)
@@ -240,79 +233,62 @@ class InternalMOTests(unittest.TestCase):
         self.assertEqual(self.update(rid, self.b, dept_guard_post_count=7)["dept_guard_post_count"], 7)
 
 
-    def test_stale_client_update_and_delete(self):
-        r = self.create()
-        rid, version = r["id"], r["version"]
-        new = self.update(rid, self.b, version=version, dept_guard_post_count=15)
-        self.assertEqual(new["version"], version + 1)
-        self.expect(409, self.update, rid, self.a, version=version, dept_guard_post_count=99)
-        self.expect(409, self.remove, rid, self.a, version)
-        self.assertEqual(self.get(rid)["dept_guard_post_count"], 15)
-
-    def test_independent_worker_duplicate_database_constraint(self):
-        # Disable the local optimization to simulate separate worker processes.
-        # Both requests pass the read check before either inserts.
-        barrier = threading.Barrier(2)
-        original = S._initial_workflow_status
-        def both_checked(*args):
-            result = original(*args)
-            barrier.wait(10)
-            return result
-        def outcome(who):
-            try:
-                return self.create(who)["id"]
-            except HTTPException as exc:
-                return exc.status_code
-        with patch.object(write_lock, "_request_lock", side_effect=lambda *a: nullcontext()), \
-             patch.object(S, "_initial_workflow_status", side_effect=both_checked), \
-             ThreadPoolExecutor(max_workers=2) as pool:
-            outcomes = list(pool.map(outcome, (self.a, self.b)))
-        self.assertEqual(outcomes.count(409), 1)
-        self.assertEqual(self.count(MoDailyTransaction), 1)
-        self.assertEqual(self.count(MoDailyTransactionDetail1), 1)
-
-    def test_independent_worker_optimistic_update(self):
-        r = self.create()
-        rid, version = r["id"], r["version"]
-        barrier = threading.Barrier(2)
-        original = S._build_response
-        seen = threading.local()
-        def both_read(txn, db, *args):
-            if txn.mo_daily_transaction_id == rid and not getattr(seen, "read", False):
-                seen.read = True
-                barrier.wait(10)
-            return original(txn, db, *args)
-        def outcome(who, count):
-            try:
-                return self.update(rid, who, version=version, dept_guard_post_count=count)
-            except HTTPException as exc:
-                return exc.status_code
-        with patch.object(write_lock, "_request_lock", side_effect=lambda *a: nullcontext()), \
-             patch.object(S, "_build_response", side_effect=both_read), \
-             ThreadPoolExecutor(max_workers=2) as pool:
-            a = pool.submit(outcome, self.a, 31)
-            b = pool.submit(outcome, self.b, 32)
-            results = [a.result(15), b.result(15)]
-        self.assertEqual(results.count(409), 1)
-        saved = next(x for x in results if isinstance(x, dict))
-        self.assertEqual(saved["version"], version + 1)
-        self.assertEqual(self.get(rid)["dept_guard_post_count"], saved["dept_guard_post_count"])
-        self.assertEqual(self.count(MoWorkflowEvent), 2)
-
-    def test_no_shared_org_record_lock(self):
-        # Hold a MO create transaction open and independently acquire the shared
-        # department row. This would time out with the old implementation.
+    def test_database_lock_rejects_independent_workers(self):
+        # Simulate independent processes by disabling the local optimization.
         entered, release = threading.Event(), threading.Event()
         original = S._replace_detail1
         def hold(*args):
             entered.set()
             if not release.wait(15):
-                raise TimeoutError("Test did not release writer")
+                raise TimeoutError("Writer was not released")
+            return original(*args)
+        with patch.object(write_lock, "_request_lock", side_effect=lambda *a: nullcontext()), \
+             patch.object(S, "_replace_detail1", side_effect=hold), \
+             ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(self.create)
+            try:
+                self.assertTrue(entered.wait(10))
+                self.expect(409, pool.submit(self.create, self.b).result, 5)
+            finally:
+                release.set()
+            first.result(10)
+        self.assertEqual(self.count(MoDailyTransaction), 1)
+        self.expect(409, self.create, self.b)
+
+    def test_database_lock_rejects_independent_updates(self):
+        rid = self.create()["id"]
+        entered, release = threading.Event(), threading.Event()
+        original = S._build_response
+        def hold(txn, db, *args):
+            if txn.mo_daily_transaction_id == rid and not entered.is_set():
+                entered.set()
+                if not release.wait(15):
+                    raise TimeoutError("Writer was not released")
+            return original(txn, db, *args)
+        with patch.object(write_lock, "_request_lock", side_effect=lambda *a: nullcontext()), \
+             patch.object(S, "_build_response", side_effect=hold), \
+             ThreadPoolExecutor(max_workers=3) as pool:
+            first = pool.submit(self.update, rid, self.a, dept_guard_post_count=10)
+            try:
+                self.assertTrue(entered.wait(10))
+                self.expect(409, pool.submit(self.update, rid, self.b, dept_guard_post_count=20).result, 5)
+                self.expect(409, pool.submit(call, S.delete_report, rid, self.b).result, 5)
+            finally:
+                release.set()
+            first.result(10)
+        self.assertEqual(self.get(rid)["dept_guard_post_count"], 10)
+
+    def test_no_shared_org_record_lock(self):
+        entered, release = threading.Event(), threading.Event()
+        original = S._replace_detail1
+        def hold(*args):
+            entered.set()
+            if not release.wait(15):
+                raise TimeoutError("Writer was not released")
             return original(*args)
         def lock_shared_department():
             with SessionLocal() as db:
-                row = db.execute(select(Department).where(Department.department_id == 1).with_for_update(nowait=True)).scalar_one()
-                return row.department_id
+                return db.execute(select(Department).where(Department.department_id == 1).with_for_update(nowait=True)).scalar_one().department_id
         with patch.object(S, "_replace_detail1", side_effect=hold), ThreadPoolExecutor(max_workers=2) as pool:
             first = pool.submit(self.create)
             try:
@@ -322,34 +298,26 @@ class InternalMOTests(unittest.TestCase):
                 release.set()
             first.result(10)
 
-
-    def test_independent_worker_update_delete_race(self):
-        report = self.create()
-        rid, version = report["id"], report["version"]
-        barrier = threading.Barrier(2)
-        original = S._check_version
-        def check(txn, expected):
-            original(txn, expected)
-            barrier.wait(10)
-        def outcome(fn, *args, **kwargs):
-            try:
-                return fn(*args, **kwargs)
-            except HTTPException as exc:
-                return exc.status_code
-        with patch.object(write_lock, "_request_lock", side_effect=lambda *a: nullcontext()), \
-             patch.object(S, "_check_version", side_effect=check), \
-             ThreadPoolExecutor(max_workers=2) as pool:
-            a = pool.submit(outcome, self.update, rid, self.a, version=version, dept_guard_post_count=42)
-            b = pool.submit(outcome, self.remove, rid, self.b, version)
-            results = [a.result(15), b.result(15)]
-        self.assertEqual(results.count(409), 1)
-        if isinstance(results[0], dict):
-            self.assertEqual(self.get(rid)["dept_guard_post_count"], 42)
-            self.assertEqual(self.count(MoDailyTransactionDetail1), 1)
-        else:
-            self.expect(404, self.get, rid)
-            self.assertEqual(self.count(MoDailyTransactionDetail1), 0)
-            self.assertEqual(self.count(MoWorkflowEvent), 0)
+    def test_named_lock_uses_one_connection_and_is_released(self):
+        drain()
+        with SessionLocal() as db:
+            db.execute(text("SELECT 1"))  # simulated authorization read
+            name = write_lock._lock_name(db, "test:single")
+            with write_lock._database_lock(db, "test:single"):
+                self.assertEqual(engine.pool.checkedout(), 1)
+                self.assertEqual(db.scalar(text("SELECT IS_USED_LOCK(:name) = CONNECTION_ID()"), {"name": name}), 1)
+                db.commit()
+            self.assertEqual(engine.pool.checkedout(), 0)
+        with SessionLocal() as db:
+            self.assertEqual(db.scalar(text("SELECT IS_FREE_LOCK(:name)"), {"name": name}), 1)
+        with SessionLocal() as db:
+            with self.assertRaisesRegex(RuntimeError, "injected"):
+                with write_lock._database_lock(db, "test:single"):
+                    db.rollback()
+                    raise RuntimeError("injected")
+        with SessionLocal() as db:
+            self.assertEqual(db.scalar(text("SELECT IS_FREE_LOCK(:name)"), {"name": name}), 1)
+        drain()
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import datetime
 from enum import Enum
 from typing import Optional
 
-from sqlalchemy import Computed, Date, DateTime, Integer, String, Text, UniqueConstraint, func, text
+from sqlalchemy import Boolean, DateTime, Integer, String, Text, func, text
 from sqlalchemy import Enum as SQLAlchemyEnum
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -19,13 +19,6 @@ class ApprovedStatusEnum(str, Enum):
 
 class MoDailyTransaction(Base):
     __tablename__ = "mo_daily_transactions"
-    __table_args__ = (
-        UniqueConstraint("department_id", "division_id", "report_day", name="uq_mo_report_scope_day"),
-    )
-
-    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default=text("1"))
-    report_day: Mapped[date] = mapped_column(Date, Computed("DATE(created_at)", persisted=True), nullable=True)
-    __mapper_args__ = {"version_id_col": version}
 
     mo_daily_transaction_id: Mapped[int] = mapped_column(
         Integer, primary_key=True, autoincrement=True, index=True

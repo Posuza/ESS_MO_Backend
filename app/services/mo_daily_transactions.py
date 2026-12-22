@@ -61,7 +61,7 @@ from app.models.mo_daily_transactions import ApprovedStatusEnum, MoDailyTransact
 from app.models.mo_transaction_discipline_warning import MoTransactionDisciplineWarning
 from app.models.positions import Position
 from app.services.mo_workflow_events import record_workflow_event
-from app.core.mo.write_lock import serialize_report_change, serialize_report_create
+from app.core.mo.write_lock import serialize_report_change, serialize_report_create, lock_creation_scope
 from app.schemas.mo_daily_transactions import (
     MoDailyTransactionCreate,
     MoDailyTransactionResponse,
@@ -131,11 +131,6 @@ class MoDailyTransactionService:
     # ─── Helpers ──────────────────────────────────────────────────────────────
 
     @staticmethod
-    def _check_version(txn: MoDailyTransaction, expected_version: int) -> None:
-        if txn.version != expected_version:
-            raise HTTPException(status_code=409, detail="Report changed; reload before retrying")
-
-    @staticmethod
     def _as_int(value, default: int = 0) -> int:
         if value is None or value == "":
             return default
@@ -190,7 +185,6 @@ class MoDailyTransactionService:
         data = {
             "id": txn.mo_daily_transaction_id,
             "mo_daily_transaction_id": txn.mo_daily_transaction_id,
-            "version": txn.version,
             "department_id": txn.department_id,
             "department_name": txn.department_name,
             "division_id": txn.division_id,
@@ -676,7 +670,7 @@ class MoDailyTransactionService:
                 select(MoDailyTransaction).where(
                     MoDailyTransaction.department_id == data["department_id"],
                     MoDailyTransaction.division_id == data.get("division_id", 0),
-                    MoDailyTransaction.report_day == today,
+                    func.date(MoDailyTransaction.created_at) == today,
                 )
             )
             .scalars()
@@ -837,7 +831,6 @@ class MoDailyTransactionService:
 
         return {
             "mo_daily_transaction_id": txn.mo_daily_transaction_id,
-            "version": txn.version,
             "workflow_status": txn.workflow_status,
             "updated_by": txn.updated_by,
             "updated_by_position_name": updated_by_position_name,
@@ -881,7 +874,6 @@ class MoDailyTransactionService:
         enforce_report_scope(actor_employee, txn, db)
         validate_report_scope_is_active(db, txn)
 
-        MoDailyTransactionService._check_version(txn, data.pop("version"))
         requested_workflow_status = data.pop("workflow_status", None)
 
         old_data = MoDailyTransactionService._build_response(txn, db)
@@ -1106,6 +1098,18 @@ class MoDailyTransactionService:
             )
         # ──────────────────────────────────────────────────────────────────────
 
+        # Serialize a move with report creation in its destination scope.
+        if "division_id" in data and data["division_id"] != txn.division_id:
+            lock_creation_scope(db, txn.department_id, data["division_id"])
+            duplicate = db.scalar(select(MoDailyTransaction.mo_daily_transaction_id).where(
+                MoDailyTransaction.department_id == txn.department_id,
+                MoDailyTransaction.division_id == data["division_id"],
+                func.date(MoDailyTransaction.created_at) == txn.created_at.date(),
+                MoDailyTransaction.mo_daily_transaction_id != txn.mo_daily_transaction_id,
+            ))
+            if duplicate is not None:
+                raise HTTPException(status_code=409, detail="A report already exists for this department, division and date")
+
         # Update main transaction fields
         for field in (
             "division_id",
@@ -1279,7 +1283,6 @@ class MoDailyTransactionService:
         db: Session,
         mo_daily_transaction_id: int,
         actor_employee: Employee,
-        expected_version: int,
     ) -> dict:
         txn = (
             db.execute(
@@ -1301,7 +1304,6 @@ class MoDailyTransactionService:
             actor_employee, txn, db
         )
         validate_report_scope_is_active(db, txn)
-        MoDailyTransactionService._check_version(txn, expected_version)
         _, workflow_state = split_workflow_status(
             txn.workflow_status
         )
@@ -1314,11 +1316,6 @@ class MoDailyTransactionService:
         deleted_report_id = txn.mo_daily_transaction_id
         deleted_department_id = txn.department_id
         deleted_division_id = txn.division_id
-
-        # Claim the version before touching child rows. A concurrent write fails
-        # here, leaving its details and history intact.
-        txn.updated_at = func.now()
-        db.flush()
 
         # CASCADE should handle details, but be explicit
         db.execute(
