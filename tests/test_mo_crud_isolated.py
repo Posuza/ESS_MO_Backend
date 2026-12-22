@@ -1,0 +1,234 @@
+"""Direct MO service tests; no HTTP login or production DB settings."""
+import os
+import sys
+import types
+import unittest
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime
+from pathlib import Path
+from unittest.mock import patch
+
+if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("MO_ISOLATED_TEST") != "1":
+    raise RuntimeError("Run only in the isolated GitHub Actions MySQL job")
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+config = types.ModuleType("app.core.config")
+config.settings = types.SimpleNamespace(
+    DB_ENGINE="mysql", DB_HOST="127.0.0.1", DB_PORT=3306,
+    DB_USER="ci_user", DB_PASSWORD="ci_password", DB_NAME="ci_test")
+sys.modules["app.core.config"] = config
+# Avoid loading unrelated API schemas; individual schema modules are real.
+schemas = types.ModuleType("app.schemas")
+schemas.__path__ = [str(ROOT / "app/schemas")]
+sys.modules["app.schemas"] = schemas
+
+from fastapi import HTTPException
+from sqlalchemy import Column, Integer, Table, select, func, delete, text
+from app.core.db.engine import Base, engine, SessionLocal
+from app.core.audit_logger import _audit_queue
+from app.models.audit_logs import AuditLog
+from app.models.employees import Employee
+from app.models.fields import FieldModel
+from app.models.departments import Department
+from app.models.divisions import Division
+from app.models.positions import Position
+from app.models.rbac import RbacCapabilityGroup, RbacPositionMapping
+from app.models.mo_daily_transactions import MoDailyTransaction
+from app.models.mo_daily_transaction_details import MoDailyTransactionDetail1
+from app.models.mo_daily_transaction_project import MoDailyTransactionProject
+from app.models.mo_transaction_discipline_warning import MoTransactionDisciplineWarning
+from app.models.mo_workflow_events import MoWorkflowEvent
+from app.schemas.mo_daily_transactions import MoDailyTransactionCreate as Create, MoDailyTransactionUpdate as Update
+from app.services import mo_daily_transactions as module
+
+S = module.MoDailyTransactionService
+# Only reference-table keys unrelated to MO are fixtures; actors, RBAC and MO
+# use the actual application ORM models, rules, and services.
+for table, key in (("roles","role_id"),("name_prefixs","prefix_id"),
+                   ("addresses","address_id"),("routes","route_id"),("shifts","shift_id")):
+    Table(table, Base.metadata, Column(key, Integer, primary_key=True))
+
+def call(fn, *args):
+    with SessionLocal() as db:
+        return fn(db, *args)
+
+def actor(code):
+    with SessionLocal() as db:
+        e = db.get(Employee, code)
+        db.expunge(e)
+        return e
+
+def drain():
+    deadline = time.monotonic() + 20
+    while _audit_queue.unfinished_tasks and time.monotonic() < deadline:
+        time.sleep(.02)
+    if _audit_queue.unfinished_tasks:
+        raise AssertionError("Audit queue did not drain")
+    if engine.pool.checkedout() != 0:
+        raise AssertionError("Connection still checked out")
+
+class InternalMOTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        assert engine.url.host == "127.0.0.1" and engine.url.database == "ci_test"
+        Base.metadata.create_all(engine)
+        with SessionLocal() as db:
+            db.execute(Base.metadata.tables["roles"].insert().values(role_id=1))
+            db.execute(Base.metadata.tables["name_prefixs"].insert().values(prefix_id=1))
+            for code in ("990001","990002","990003","990004"):
+                db.add(Employee(employee_code=code, password="000000", role_id=1,
+                    name_prefix_id=1, first_name="Synthetic", last_name=code,
+                    birth_date=date(1990,1,1), created_by=code, is_active=True))
+                db.flush()
+            db.add(FieldModel(field_id=1, field_name="CI field", created_by="990001"))
+            db.flush()
+            for i in (1,2):
+                db.add(Department(department_id=i, department_name=f"CI dept {i}", field_id=1, created_by="990001"))
+            db.add_all([Position(position_id=1, position_name="Director", created_by="990001"),
+                        Position(position_id=2, position_name="Manager", created_by="990001")])
+            db.flush()
+            db.add(Division(division_id=1, division_name="CI division", field_id=1, department_id=1, created_by="990001"))
+            db.flush()
+            for code, dept, pos, div in (("990001",1,1,None),("990002",1,1,None),("990003",2,1,None),("990004",1,2,1)):
+                e = db.get(Employee, code)
+                e.field_id, e.department_id, e.position_id, e.division_id = 1, dept, pos, div
+            for pos, group in ((1,"REGIONAL_DIRECTOR"),(2,"DISTRICT_MANAGER")):
+                db.add(RbacCapabilityGroup(consumer_key="PRMS", group_key=group, group_name=group, semantic_version=1))
+                db.add(RbacPositionMapping(consumer_key="PRMS", position_id=pos, revision=1, group_key=group,
+                    semantic_version=1, state=1, effective_at=datetime(2020,1,1)))
+            db.commit()
+        cls.a, cls.b, cls.c, cls.manager = [actor(code) for code in ("990001","990002","990003","990004")]
+
+    def setUp(self):
+        drain()
+        with SessionLocal() as db:
+            for model in (MoWorkflowEvent, MoDailyTransactionDetail1, MoDailyTransactionProject,
+                          MoTransactionDisciplineWarning, MoDailyTransaction, AuditLog):
+                db.execute(delete(model))
+            db.commit()
+
+    def tearDown(self):
+        drain()
+
+    @classmethod
+    def tearDownClass(cls):
+        engine.dispose()
+
+    def create(self, who=None, dept=1, div=0):
+        return call(S.create_report, Create(department_id=dept, division_id=div,
+            dept_guard_post_count=3, projects=[{"name":"CI project"}],
+            disciplines=[{"key":"uniform","label":"Uniform","value":2}]), who or self.a)
+
+    def update(self, rid, who=None, **changes):
+        return call(S.update_report, rid, Update(**changes), who or self.a)
+
+    def get(self, rid, who=None):
+        return call(S.get_report, rid, who or self.a)
+
+    def expect(self, code, fn, *args, **kwargs):
+        with self.assertRaises(HTTPException) as cm:
+            fn(*args, **kwargs)
+        self.assertEqual(cm.exception.status_code, code)
+
+    def count(self, model):
+        with SessionLocal() as db:
+            return db.scalar(select(func.count()).select_from(model))
+
+    def test_crud_details_and_access(self):
+        r = self.create()
+        rid = r["id"]
+        self.assertEqual(self.get(rid)["dept_guard_post_count"], 3)
+        self.assertEqual(self.get(rid)["projects"][0]["name"], "CI project")
+        self.assertEqual(self.get(rid)["disciplines"][0]["value"], 2)
+        self.expect(403, self.get, rid, self.c)
+        self.expect(409, self.create, self.b)
+        self.assertEqual(self.update(rid, self.b, dept_guard_post_count=9)["dept_guard_post_count"], 9)
+        self.assertEqual(self.get(rid)["disciplines"][0]["value"], 2)
+        call(S.delete_report, rid, self.a)
+        self.expect(404, self.get, rid)
+        for model in (MoDailyTransaction, MoDailyTransactionDetail1, MoDailyTransactionProject,
+                      MoTransactionDisciplineWarning, MoWorkflowEvent):
+            self.assertEqual(self.count(model), 0)
+        drain()
+        self.assertGreaterEqual(self.count(AuditLog), 3)
+
+    def test_concurrent_duplicate_create(self):
+        entered, release = threading.Event(), threading.Event()
+        original = S._replace_detail1
+        def hold(*args):
+            entered.set()
+            if not release.wait(10):
+                raise TimeoutError("Test did not release writer")
+            return original(*args)
+        with patch.object(S, "_replace_detail1", side_effect=hold), ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(self.create)
+            try:
+                self.assertTrue(entered.wait(10))
+                second = pool.submit(self.create, self.b)
+                self.expect(409, second.result, 5)
+            finally:
+                release.set()
+            first.result(10)
+        self.assertEqual(self.count(MoDailyTransaction), 1)
+        self.assertEqual(self.count(MoDailyTransactionDetail1), 1)
+
+    def test_same_report_conflict_other_report_unblocked(self):
+        rid = self.create()["id"]
+        other = self.create(self.c, 2)["id"]
+        entered, release = threading.Event(), threading.Event()
+        original = S._build_response
+        def hold(txn, db, *args):
+            if txn.mo_daily_transaction_id == rid and not entered.is_set():
+                entered.set()
+                if not release.wait(15):
+                    raise TimeoutError("Test did not release writer")
+            return original(txn, db, *args)
+        with patch.object(S, "_build_response", side_effect=hold), ThreadPoolExecutor(max_workers=4) as pool:
+            first = pool.submit(self.update, rid, self.a, dept_guard_post_count=10)
+            try:
+                self.assertTrue(entered.wait(10))
+                conflict = pool.submit(self.update, rid, self.b, dept_guard_post_count=20)
+                self.expect(409, conflict.result, 5)
+                conflict = pool.submit(call, S.delete_report, rid, self.b)
+                self.expect(409, conflict.result, 5)
+                independent = pool.submit(self.update, other, self.c, dept_guard_post_count=30)
+                self.assertEqual(independent.result(5)["dept_guard_post_count"], 30)
+            finally:
+                release.set()
+            first.result(10)
+        self.assertEqual(self.get(rid)["dept_guard_post_count"], 10)
+        self.assertEqual(self.update(rid, self.b, dept_guard_post_count=11)["dept_guard_post_count"], 11)
+
+    def test_workflow_edit_lock_approve_and_send_back(self):
+        rid = self.create(self.manager, 1, 1)["id"]
+        self.assertEqual(self.get(rid)["workflow_status"], "WAITING_DIRECTOR")
+        self.expect(403, self.update, rid, self.manager, approved_status="APPROVED")
+        self.assertEqual(self.update(rid, self.a, workflow_status="EDITING_DIRECTOR")["workflow_status"], "EDITING_DIRECTOR")
+        self.expect(409, self.update, rid, self.b, dept_guard_post_count=8)
+        self.expect(409, call, S.delete_report, rid, self.b)
+        self.update(rid, self.a, workflow_status="WAITING_DIRECTOR")
+        self.assertEqual(self.update(rid, self.b, approved_status="APPROVED")["approved_status"], "APPROVED")
+        self.expect(409, self.update, rid, self.a, dept_guard_post_count=8)
+        self.assertEqual(self.update(rid, self.b, approved_status="REJECTED")["workflow_status"], "RETURNED_TO_MANAGER")
+        self.assertEqual(self.get(rid, self.manager)["approved_status"], "REJECTED")
+
+    def test_transaction_rollback_and_recovery(self):
+        with patch.object(module, "record_workflow_event", side_effect=RuntimeError("injected failure")):
+            with self.assertRaisesRegex(RuntimeError,"injected failure"):
+                self.create()
+        self.assertEqual(self.count(MoDailyTransaction), 0)
+        self.assertEqual(self.count(MoDailyTransactionDetail1), 0)
+        r = self.create()
+        rid = r["id"]
+        with patch.object(module, "record_workflow_event", side_effect=RuntimeError("injected failure")):
+            with self.assertRaisesRegex(RuntimeError,"injected failure"):
+                self.update(rid, self.a, dept_guard_post_count=99)
+        self.assertEqual(self.get(rid)["dept_guard_post_count"], 3)
+        self.assertEqual(self.count(MoWorkflowEvent), 1)
+        self.assertEqual(self.update(rid, self.b, dept_guard_post_count=7)["dept_guard_post_count"], 7)
+
+if __name__ == "__main__":
+    unittest.main()
