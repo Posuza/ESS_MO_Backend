@@ -16,10 +16,12 @@ def load(path, mocks):
         module = types.ModuleType(name)
         module.__dict__.update(attrs)
         modules[name] = module
-    spec = importlib.util.spec_from_file_location("isolated_" + path.stem, path)
+    spec = importlib.util.spec_from_file_location("isolated_" + path.parent.name + "_" + path.stem, path)
     module = importlib.util.module_from_spec(spec)
     with patch.dict(sys.modules, modules):
+        sys.modules[spec.name] = module
         spec.loader.exec_module(module)
+    sys.modules[spec.name] = module
     return module
 
 class AuditTests(unittest.TestCase):
