@@ -1,0 +1,28 @@
+name: Cross-platform MO write locks
+on:
+  push:
+    branches: [development]
+    paths:
+      - 'app/core/mo/**'
+      - 'app/models/**'
+      - 'app/core/db/**'
+      - 'tests/test_mo_write_lock.py'
+      - '.github/workflows/mo-write-lock.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  lock:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install 'SQLAlchemy>=2,<3' 'fastapi>=0.115,<1'
+      - run: python tests/test_mo_write_lock.py -v

@@ -7,7 +7,7 @@ coordinate workers on different machines, with no schema change.
 
 from __future__ import annotations
 
-import fcntl
+import errno
 import hashlib
 import os
 import tempfile
@@ -23,6 +23,34 @@ from app.models.departments import Department
 from app.models.divisions import Division
 from app.models.mo_daily_transactions import MoDailyTransaction
 
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
+
+def _acquire_file_lock(lock_file):
+    """Acquire a nonblocking exclusive lock on the same byte/file everywhere."""
+    if os.name == "nt":
+        lock_file.seek(0)
+        try:
+            # Windows permits byte-range locks beyond EOF; no file writes needed.
+            msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK) or getattr(exc, "winerror", None) == 33:
+                raise BlockingIOError(errno.EAGAIN, "Report lock is held") from exc
+            raise
+    else:
+        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _release_file_lock(lock_file):
+    if os.name == "nt":
+        lock_file.seek(0)
+        msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        fcntl.flock(lock_file, fcntl.LOCK_UN)
+
 
 @contextmanager
 def _request_lock(db, key: str):
@@ -37,7 +65,7 @@ def _request_lock(db, key: str):
     lock_dir.mkdir(exist_ok=True)
     with (lock_dir / digest).open("a+b") as lock_file:
         try:
-            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _acquire_file_lock(lock_file)
         except BlockingIOError:
             raise HTTPException(
                 status_code=409,
@@ -46,7 +74,7 @@ def _request_lock(db, key: str):
         try:
             yield
         finally:
-            fcntl.flock(lock_file, fcntl.LOCK_UN)
+            _release_file_lock(lock_file)
 
 
 @contextmanager
