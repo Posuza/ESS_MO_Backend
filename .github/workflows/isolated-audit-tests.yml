@@ -3,8 +3,7 @@ on:
   push:
     branches: [development]
     paths:
-      - 'app/core/audit_logger.py'
-      - 'app/core/db/**'
+      - 'app/**'
       - 'tests/test_audit_queue_isolated.py'
       - '.github/workflows/isolated-audit-tests.yml'
   workflow_dispatch:

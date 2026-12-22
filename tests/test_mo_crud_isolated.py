@@ -322,5 +322,34 @@ class InternalMOTests(unittest.TestCase):
                 release.set()
             first.result(10)
 
+
+    def test_independent_worker_update_delete_race(self):
+        report = self.create()
+        rid, version = report["id"], report["version"]
+        barrier = threading.Barrier(2)
+        original = S._check_version
+        def check(txn, expected):
+            original(txn, expected)
+            barrier.wait(10)
+        def outcome(fn, *args, **kwargs):
+            try:
+                return fn(*args, **kwargs)
+            except HTTPException as exc:
+                return exc.status_code
+        with patch.object(write_lock, "_request_lock", side_effect=lambda *a: nullcontext()), \
+             patch.object(S, "_check_version", side_effect=check), \
+             ThreadPoolExecutor(max_workers=2) as pool:
+            a = pool.submit(outcome, self.update, rid, self.a, version=version, dept_guard_post_count=42)
+            b = pool.submit(outcome, self.remove, rid, self.b, version)
+            results = [a.result(15), b.result(15)]
+        self.assertEqual(results.count(409), 1)
+        if isinstance(results[0], dict):
+            self.assertEqual(self.get(rid)["dept_guard_post_count"], 42)
+            self.assertEqual(self.count(MoDailyTransactionDetail1), 1)
+        else:
+            self.expect(404, self.get, rid)
+            self.assertEqual(self.count(MoDailyTransactionDetail1), 0)
+            self.assertEqual(self.count(MoWorkflowEvent), 0)
+
 if __name__ == "__main__":
     unittest.main()
