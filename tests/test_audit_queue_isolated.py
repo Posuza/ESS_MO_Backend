@@ -72,5 +72,63 @@ class MySQLTests(unittest.TestCase):
         finally:
             db.engine.dispose()
 
+    def test_real_audit_writes(self):
+        from sqlalchemy import Column, String, Table, event, select, func
+        settings = types.SimpleNamespace(DB_ENGINE="mysql", DB_HOST="127.0.0.1",
+            DB_PORT=3306, DB_USER="ci_user", DB_PASSWORD="ci_password", DB_NAME="ci_test")
+        db = load(ROOT / "app/core/db/engine.py", {"app.core.config": {"settings": settings}})
+        Table("employees", db.Base.metadata, Column("employee_code", String(6), primary_key=True))
+        model = load(ROOT / "app/models/audit_logs.py", {"app.core.orm": {"Base": db.Base}})
+        schema = load(ROOT / "app/schemas/audit_logs.py", {})
+        session = load(ROOT / "app/core/db/session.py", {
+            "app.core.db.engine": {"SessionLocal": db.SessionLocal},
+            "app.core.registries": {"DATABASE_ERROR_CONNECTION_FAILED": "failed",
+                                    "DATABASE_ERROR_HOST_BLOCKED": "blocked"},
+        })
+        service = load(ROOT / "app/services/audit_logs.py", {
+            "app.core.db.session": {"get_session": session.get_session},
+            "app.models.audit_logs": {"AuditLog": model.AuditLog},
+            "app.schemas.audit_logs": {"AuditLogCreate": schema.AuditLogCreate},
+        })
+        audit = load(ROOT / "app/core/audit_logger.py", {
+            "app.services.audit_logs": {"AuditLogService": service.AuditLogService},
+            "app.schemas.audit_logs": {"AuditLogCreate": schema.AuditLogCreate},
+        })
+        active = peak = 0
+        threads = set()
+        physical = set()
+        @event.listens_for(db.engine, "checkout")
+        def checkout(conn, record, proxy):
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            threads.add(threading.get_ident())
+            physical.add(conn.thread_id())
+        @event.listens_for(db.engine, "checkin")
+        def checkin(conn, record):
+            nonlocal active
+            active -= 1
+        try:
+            db.Base.metadata.create_all(db.engine)
+            threads.clear()
+            start = time.monotonic()
+            with ThreadPoolExecutor(max_workers=16) as pool:
+                list(pool.map(lambda i: audit.audit_logger.log(action=f"stress-{i}"), range(5000)))
+            deadline = time.monotonic() + 180
+            while audit._audit_queue.unfinished_tasks and time.monotonic() < deadline:
+                time.sleep(.05)
+            self.assertEqual(audit._audit_queue.unfinished_tasks, 0)
+            self.assertEqual(db.engine.pool.checkedout(), 0)
+            self.assertEqual(len(threads), 1)
+            self.assertEqual(peak, 1)
+            with db.SessionLocal() as s:
+                total, unique = s.execute(select(func.count(), func.count(func.distinct(model.AuditLog.action)))).one()
+                self.assertEqual((total, unique), (5000, 5000))
+            self.assertEqual(db.engine.pool.checkedout(), 0)
+            self.assertEqual(len(physical), 1)
+            print(f"Real audit writes: {total}; unique: {unique}; peak checked out: {peak}; physical connections: {len(physical)}; elapsed: {time.monotonic()-start:.2f}s")
+        finally:
+            db.engine.dispose()
+
 if __name__ == "__main__":
     unittest.main()
