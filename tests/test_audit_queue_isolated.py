@@ -18,10 +18,18 @@ def load(path, mocks):
         modules[name] = module
     spec = importlib.util.spec_from_file_location("isolated_" + path.parent.name + "_" + path.stem, path)
     module = importlib.util.module_from_spec(spec)
-    with patch.dict(sys.modules, modules):
-        sys.modules[spec.name] = module
-        spec.loader.exec_module(module)
+    missing = object()
+    previous = {name: sys.modules.get(name, missing) for name in modules}
+    sys.modules.update(modules)
     sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        for name, original in previous.items():
+            if original is missing:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = original
     return module
 
 class AuditTests(unittest.TestCase):
