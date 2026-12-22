@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import contextvars
 import logging
+import queue
+import time
 import threading
 from typing import Optional
 
@@ -12,6 +14,32 @@ from app.services.audit_logs import AuditLogService
 
 _logger = logging.getLogger(__name__)
 _service = AuditLogService()
+_audit_queue: queue.Queue[AuditLogCreate] = queue.Queue(maxsize=5000)
+_worker_lock = threading.Lock()
+_worker_thread: Optional[threading.Thread] = None
+
+
+def _audit_worker() -> None:
+    while True:
+        payload = _audit_queue.get()
+        try:
+            _service.create(payload)
+        except Exception:
+            _logger.exception("Audit write failed")
+            # Avoid a tight loop of connection attempts during a DB outage.
+            time.sleep(1)
+        finally:
+            _audit_queue.task_done()
+
+
+def _ensure_worker() -> None:
+    global _worker_thread
+    with _worker_lock:
+        if _worker_thread is None or not _worker_thread.is_alive():
+            _worker_thread = threading.Thread(
+                target=_audit_worker, name="audit-writer", daemon=True
+            )
+            _worker_thread.start()
 
 
 # ─── Request context (auto-injected from middleware) ────────────────────────
@@ -142,21 +170,13 @@ class _AuditWrapper:
             action=action,
         )
 
-        def _worker(p: AuditLogCreate) -> None:
-            try:
-                _service.create(p)
-            except Exception as exc:  # pragma: no cover - audit must not raise
-                _logger.error(
-                    "audit.log failed in background thread: %s", exc, exc_info=True
-                )
-
         try:
-            t = threading.Thread(target=_worker, args=(payload,), daemon=True)
-            t.start()
-        except Exception as exc:  # pragma: no cover
-            _logger.error(
-                "failed to start audit background thread: %s", exc, exc_info=True
-            )
+            _ensure_worker()
+            _audit_queue.put_nowait(payload)
+        except queue.Full:
+            _logger.error("Audit queue full; audit event could not be queued")
+        except Exception:
+            _logger.exception("Failed to enqueue audit event")
 
 
 # ─── Singleton ────────────────────────────────────────────────────────────────
