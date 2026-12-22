@@ -61,6 +61,7 @@ from app.models.mo_daily_transactions import ApprovedStatusEnum, MoDailyTransact
 from app.models.mo_transaction_discipline_warning import MoTransactionDisciplineWarning
 from app.models.positions import Position
 from app.services.mo_workflow_events import record_workflow_event
+from app.core.mo.write_lock import serialize_report_change, serialize_report_create
 from app.schemas.mo_daily_transactions import (
     MoDailyTransactionCreate,
     MoDailyTransactionResponse,
@@ -639,6 +640,7 @@ class MoDailyTransactionService:
         return list(rows)
 
     @staticmethod
+    @serialize_report_create
     def create_report(
         db: Session,
         payload: MoDailyTransactionCreate,
@@ -669,7 +671,7 @@ class MoDailyTransactionService:
                     MoDailyTransaction.department_id == data["department_id"],
                     MoDailyTransaction.division_id == data.get("division_id", 0),
                     func.date(MoDailyTransaction.created_at) == today,
-                )
+                ).with_for_update()
             )
             .scalars()
             .first()
@@ -836,6 +838,7 @@ class MoDailyTransactionService:
         }
 
     @staticmethod
+    @serialize_report_change
     def update_report(
         db: Session,
         mo_daily_transaction_id: int,
@@ -1263,6 +1266,7 @@ class MoDailyTransactionService:
         return new_data
 
     @staticmethod
+    @serialize_report_change
     def delete_report(
         db: Session,
         mo_daily_transaction_id: int,
