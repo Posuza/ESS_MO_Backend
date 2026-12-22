@@ -126,10 +126,12 @@ async def api_delete_report(
     mo_daily_transaction_id: int,
     http_request: Request,
     current_employee: Employee = None,
+    version: int = Query(..., ge=1),
     db: Session = Depends(get_db),
 ):
     return MoDailyTransactionService.delete_report(
         db=db,
         mo_daily_transaction_id=mo_daily_transaction_id,
         actor_employee=current_employee,
+        expected_version=version,
     )

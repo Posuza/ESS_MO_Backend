@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import List, Optional
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class SectorReportDiscipline(BaseModel):
@@ -100,7 +100,9 @@ class MoDailyTransactionCreate(BaseModel):
 
 
 class MoDailyTransactionUpdate(BaseModel):
-    """Flat partial update."""
+    """Flat partial update with the version originally read by the client."""
+
+    version: int = Field(ge=1)
 
     division_id: int = 0
     division_name: str = ""
@@ -157,6 +159,7 @@ class MoDailyTransactionResponse(BaseModel):
 
     id: int
     mo_daily_transaction_id: int
+    version: int
     department_id: int
     department_name: str = ""
     division_id: int = 0
